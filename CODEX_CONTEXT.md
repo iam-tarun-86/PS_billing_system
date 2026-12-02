@@ -760,4 +760,23 @@ User approved correcting the three saving gaps found in the follow-up audit, and
 - Existing-database safety reviewed: same identifier `com.perumalstores.psbilling`, same app-data database path, starter data only created when no database exists. NSIS same-version **Add/Reinstall** proceeds without uninstalling; removing app data is a separate explicit uninstall checkbox and is excluded in update mode. Close the store app, transfer only the setup executable, and choose Add/Reinstall if prompted; retain the current store database.
 - No application behavior was changed during this installer refresh. Physical thermal printing and executing the installer on the store PC were not tested here; perform a short on-device check before the next billing session. No merge or push was performed. The root installer is ignored by Git and must be transferred as an artifact.
 
+## Financial Year-End Rollover & Archive Protocol — 2 December 2026
+
+- **Goal:** Cap live `database.json` growth at 1 financial year (~35 MB max) so billing saves remain fast year after year, while keeping all closed-year bills viewable, reprintable, editable, and deletable from Sales History.
+- **Schedule:** Indian Financial Year (**April 1 -> March 31**, `rolloverMonth: 4, rolloverDay: 1`). Defaults automatically if `settings.yearEnd` is absent in an existing store database — **app-only upgrade**, zero live DB migration required.
+- **Rust Backend (`tari/src-tauri/src/lib.rs`):**
+  - Added mutex-serialized IPC commands: `archive_list`, `archive_read`, `archive_write`, and `archive_rollover`.
+  - `archive_rollover` saves a pre-rollover backup (`backups/pre-rollover-<period>-<stamp>.json`) first, merges safely by bill `id` if `archives/bills_<period>.json` already exists, writes the archive atomically (`sync_all()` + rename), and only then commits the trimmed `database.json`.
+  - Throttled repeated same-day `refresh_backups` copies to at most once every 15 minutes (first write of the day still backs up immediately).
+- **Frontend & Domain (`tari/src/billing/yearEnd.js`, `YearEndModal.jsx`, `App.jsx`, `SalesHistory.jsx`, `BillingDashboard.jsx`, `tauriBridge.js`, `db.js`, `transactions.js`):**
+  - Mandatory blocking `YearEndModal` triggers at startup on/after April 1 when prior-year bills exist in `database.json` (ignores `Escape` and billing hotkeys; `Enter` confirms). Does not appear during the active financial year.
+  - `SalesHistory.jsx` adds a Financial Year dropdown (`Current Year` live + archived years) supporting View, Reprint, Edit (opens `BillingDashboard` in clearly badged archived-edit mode and reconciles product stock in `database.json`), and Delete (by immutable `id` + stock restore).
+  - Live billing `PageUp`/`PageDown` remains scoped to the current year's bills only.
+- **Verification:** 70/70 Vitest checks pass (`year-end.test.js`, `year-end-ui.test.jsx` + all 63 existing tests); 6/6 Rust `cargo test --lib` unit tests pass; `oxlint` reports 0 errors; `vite build` and `tauri build` succeeded cleanly.
+- **Updated Installers (2 December 2026):**
+  - Root `ps-billing-system_latest_setup.exe`: **3,197,850 bytes**, SHA256 `1126A16FC9C1DC5DF85E630324ECEB9A20315ED3DCFDF041FA77E85EAF298354` (matches `tari/src-tauri/target/release/bundle/nsis/ps-billing-system_0.1.0_x64-setup.exe`).
+  - Release `app.exe`: **10,818,048 bytes**, SHA256 `A05CE7C92E768B568ACAEAC1E90AFDD5960B4A53C474AE6A220B71E232CF4B4C`.
+  - `father_wor_db/database.json` remains untouched (SHA256 `DA7BD4C147784DC9D1FDD263C8E23F383C4BD95521F653DFE0E409E678331CC0`).
+- **Store Upgrade Instructions:** Close the running app on the shop PC, transfer only `ps-billing-system_latest_setup.exe`, run it and choose **Add/Reinstall** if prompted (do NOT tick "Delete application data"). All existing products, prices, slabs, and bills remain intact.
+
 *End of Master Context Manual. This document is maintained as the single source of truth for AI agents and developers.*

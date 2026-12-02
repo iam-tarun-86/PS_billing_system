@@ -1,11 +1,13 @@
 import { useDatabaseCommit } from './billing/useDatabaseCommit';
-import React, { useState, useEffect } from 'react';
-import { readDatabase, writeDatabase } from './utils/db';
+import { detectPendingRollover, prepareRolloverSnapshot } from './billing/yearEnd';
+import React, { useState, useEffect, useMemo } from 'react';
+import { readDatabase, writeDatabase, writeArchive, rolloverYear } from './utils/db';
 import LoginScreen from './components/LoginScreen';
 import BillingDashboard from './components/BillingDashboard';
 import ProductManager from './components/ProductManager';
 import SalesHistory from './components/SalesHistory';
 import PrintReceiptModal from './components/PrintReceiptModal';
+import YearEndModal from './components/YearEndModal';
 import { isTauri, tauriAPI } from './utils/tauriBridge';
 
 function App() {
@@ -15,6 +17,10 @@ function App() {
   const [activePrintInvoice, setActivePrintInvoice] = useState(null);
   const [printLanguage, setPrintLanguage] = useState('tamil'); // 'tamil' | 'english'
   const [loading, setLoading] = useState(true);
+  const [isArchivingYear, setIsArchivingYear] = useState(false);
+  const [rolloverError, setRolloverError] = useState('');
+  const [archivedEditTarget, setArchivedEditTarget] = useState(null); // { period, archive, invoice }
+  const [historyInitialPeriod, setHistoryInitialPeriod] = useState('current');
 
   // Load database from local/file storage on mount
   useEffect(() => {
@@ -55,6 +61,60 @@ function App() {
     }
   });
 
+  const pendingRollover = useMemo(
+    () => (isLoggedIn && database ? detectPendingRollover(database) : null),
+    [isLoggedIn, database]
+  );
+
+  const handleConfirmRollover = async () => {
+    if (!pendingRollover || isArchivingYear) return;
+    setIsArchivingYear(true);
+    setRolloverError('');
+    try {
+      const { archiveData, updatedDatabase } = prepareRolloverSnapshot(database, pendingRollover);
+      const ok = await rolloverYear(pendingRollover.period, archiveData, updatedDatabase);
+      if (ok !== true) throw new Error('Year-end archive write did not complete');
+      setDatabase(updatedDatabase);
+      if (isTauri()) {
+        tauriAPI.logMessage(
+          'info',
+          `Year-end rollover completed for FY ${pendingRollover.period}: archived ${pendingRollover.count} bills.`
+        );
+      }
+    } catch (err) {
+      const detail = err?.message || String(err);
+      console.error('Year-end rollover failed', err);
+      setRolloverError(detail);
+      if (isTauri()) {
+        tauriAPI.logMessage('error', `Year-end rollover FAILED: ${detail}`);
+      }
+    } finally {
+      setIsArchivingYear(false);
+    }
+  };
+
+  const handleSaveArchivedBill = async (period, updatedArchive, updatedDatabase, updatedInvoice) => {
+    try {
+      const archiveSaved = await writeArchive(period, updatedArchive);
+      if (archiveSaved !== true) {
+        alert(
+          'சேமிப்பு தோல்வி! பழைய ஆண்டு பில் சேமிக்கப்படவில்லை.\nSAVE FAILED - archived bill was NOT stored.'
+        );
+        return false;
+      }
+      const dbSaved = await handleUpdateDatabase(updatedDatabase);
+      if (dbSaved !== true) return false;
+      setArchivedEditTarget({ period, archive: updatedArchive, invoice: updatedInvoice });
+      return true;
+    } catch (err) {
+      console.error('Failed to save archived bill', err);
+      alert(
+        'சேமிப்பு தோல்வி! பழைய ஆண்டு பில் சேமிக்கப்படவில்லை.\nSAVE FAILED - archived bill was NOT stored.'
+      );
+      return false;
+    }
+  };
+
   const handleLoginSuccess = () => {
     setIsLoggedIn(true);
     setCurrentPage('billing');
@@ -64,6 +124,8 @@ function App() {
   };
 
   const handleLogOut = () => {
+    setArchivedEditTarget(null);
+    setHistoryInitialPeriod('current');
     setIsLoggedIn(false);
     if (isTauri()) {
       tauriAPI.onLogout();
@@ -111,9 +173,11 @@ function App() {
     return <LoginScreen onLogin={handleLoginSuccess} />;
   }
 
+  const isBlocked = isPending || !!pendingRollover;
+
   return (
     <>
-    <div className="app-container" inert={isPending} aria-busy={isPending}>
+    <div className="app-container" inert={isBlocked} aria-busy={isBlocked}>
       
       {/* Route mapping based on currentPage */}
       {currentPage === 'billing' && (
@@ -121,13 +185,27 @@ function App() {
           database={database}
           onUpdateDatabase={handleUpdateDatabase}
           onLogOut={handleLogOut}
-          onNavigateToInventory={() => setCurrentPage('inventory')}
-          onNavigateToHistory={() => setCurrentPage('history')}
+          onNavigateToInventory={() => {
+            setArchivedEditTarget(null);
+            setCurrentPage('inventory');
+          }}
+          onNavigateToHistory={() => {
+            setArchivedEditTarget(null);
+            setHistoryInitialPeriod('current');
+            setCurrentPage('history');
+          }}
           onPrintReceipt={(invoice, lang) => {
             setPrintLanguage(lang);
             setActivePrintInvoice(invoice);
           }}
           isPrintModalOpen={!!activePrintInvoice}
+          archivedEditTarget={archivedEditTarget}
+          onSaveArchivedBill={handleSaveArchivedBill}
+          onExitArchivedEdit={(period) => {
+            setArchivedEditTarget(null);
+            setHistoryInitialPeriod(period || 'current');
+            setCurrentPage('history');
+          }}
         />
       )}
 
@@ -144,12 +222,20 @@ function App() {
         <SalesHistory 
           database={database}
           onUpdateDatabase={handleUpdateDatabase}
-          onBack={() => setCurrentPage('billing')}
+          onBack={() => {
+            setHistoryInitialPeriod('current');
+            setCurrentPage('billing');
+          }}
           onPrintReceipt={(invoice, lang = 'tamil') => {
             setPrintLanguage(lang);
             setActivePrintInvoice(invoice);
           }}
           isPrintModalOpen={!!activePrintInvoice}
+          initialPeriod={historyInitialPeriod}
+          onEditArchivedBill={(period, archive, invoice) => {
+            setArchivedEditTarget({ period, archive, invoice });
+            setCurrentPage('billing');
+          }}
         />
       )}
 
@@ -164,6 +250,14 @@ function App() {
       )}
 
     </div>
+    {pendingRollover && (
+      <YearEndModal
+        pendingRollover={pendingRollover}
+        onConfirm={handleConfirmRollover}
+        isArchiving={isArchivingYear}
+        error={rolloverError}
+      />
+    )}
     {isPending && currentPage !== 'billing' && (
       <div role="status" style={{ position: 'fixed', bottom: 12, left: '50%', background: '#ffffff', color: '#000000', padding: '10px 18px', border: '2px solid #15803d', zIndex: 2000 }}>
         சேமிக்கிறது... / Saving...

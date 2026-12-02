@@ -24,7 +24,7 @@ const quantitiesByCode = items => {
 };
 
 // Restore every old line, then deduct every new line, including repeated codes.
-const adjustStock = (products, oldItems, newItems) => {
+export const adjustStock = (products, oldItems, newItems) => {
   const oldQuantities = quantitiesByCode(oldItems);
   const newQuantities = quantitiesByCode(newItems);
   return products.map(product => {

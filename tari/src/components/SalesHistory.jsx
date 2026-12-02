@@ -1,10 +1,20 @@
 import { prepareBillDeletion } from '../billing/transactions';
+import { getCurrentPeriod, prepareArchivedBillDelete } from '../billing/yearEnd';
+import { listArchives, readArchive, writeArchive } from '../utils/db';
 import React, { useState, useEffect } from 'react';
-import { ArrowLeft, Search, Calendar, DollarSign, RefreshCw, Printer, FileSpreadsheet, BarChart2, TrendingUp, X } from 'lucide-react';
+import { ArrowLeft, Search, Calendar, DollarSign, RefreshCw, Printer, FileSpreadsheet, BarChart2, TrendingUp, X, Archive, Edit } from 'lucide-react';
 import { exportToCSV } from '../utils/csv';
 import { isTauri, tauriAPI } from '../utils/tauriBridge';
 
-export default function SalesHistory({ database, onUpdateDatabase, onBack, onPrintReceipt, isPrintModalOpen }) {
+export default function SalesHistory({
+  database,
+  onUpdateDatabase,
+  onBack,
+  onPrintReceipt,
+  isPrintModalOpen,
+  initialPeriod = 'current',
+  onEditArchivedBill = null
+}) {
   const logInfo = (msg) => {
     if (isTauri()) {
       tauriAPI.logMessage('info', msg);
@@ -40,8 +50,15 @@ export default function SalesHistory({ database, onUpdateDatabase, onBack, onPri
     return `${dd}/${mm}/${yyyy}`;
   };
 
+  const currentFY = getCurrentPeriod(new Date(), database);
+  const [archives, setArchives] = useState([]);
+  const [selectedPeriod, setSelectedPeriod] = useState(initialPeriod || 'current');
+  const [loadedArchive, setLoadedArchive] = useState(null);
+  const [archiveLoading, setArchiveLoading] = useState(false);
+  const [archiveError, setArchiveError] = useState('');
+
   const [searchTerm, setSearchTerm] = useState('');
-  const [filterDate, setFilterDate] = useState(getTodayDateString());
+  const [filterDate, setFilterDate] = useState(initialPeriod && initialPeriod !== 'current' ? '' : getTodayDateString());
   const [visibleCount, setVisibleCount] = useState(100);
   
   // Sales Visualizer states
@@ -51,10 +68,57 @@ export default function SalesHistory({ database, onUpdateDatabase, onBack, onPri
   const [hoveredPosition, setHoveredPosition] = useState({ x: 0, y: 0 });
   const [viewingBillDetails, setViewingBillDetails] = useState(null);
 
+  // Load available closed-year archives on mount
+  useEffect(() => {
+    let cancelled = false;
+    listArchives()
+      .then((list) => {
+        if (!cancelled) setArchives(Array.isArray(list) ? list : []);
+      })
+      .catch((err) => {
+        console.error('Failed to list archives', err);
+      });
+    return () => { cancelled = true; };
+  }, []);
+
+  // Load selected closed-year archive on demand
+  useEffect(() => {
+    if (selectedPeriod === 'current') {
+      setLoadedArchive(null);
+      setArchiveError('');
+      setArchiveLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setArchiveLoading(true);
+    setArchiveError('');
+    readArchive(selectedPeriod, database.products)
+      .then((archive) => {
+        if (!cancelled) {
+          setLoadedArchive(archive);
+          setArchiveLoading(false);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setArchiveError(err?.message || String(err));
+          setLoadedArchive(null);
+          setArchiveLoading(false);
+        }
+      });
+    return () => { cancelled = true; };
+  }, [selectedPeriod, database.products]);
+
+  const handlePeriodChange = (period) => {
+    setSelectedPeriod(period);
+    setViewingBillDetails(null);
+    setFilterDate(period === 'current' ? getTodayDateString() : '');
+  };
+
   // Reset visibleCount when filters change
   useEffect(() => {
     setVisibleCount(100);
-  }, [searchTerm, filterDate]);
+  }, [searchTerm, filterDate, selectedPeriod]);
 
   // Handle lazy loading scroll
   const handleScroll = (e) => {
@@ -203,7 +267,10 @@ export default function SalesHistory({ database, onUpdateDatabase, onBack, onPri
     return [];
   };
 
-  const transactions = database.transactions || [];
+  const isArchivedView = selectedPeriod !== 'current';
+  const transactions = isArchivedView
+    ? (loadedArchive?.transactions || [])
+    : (database.transactions || []);
 
   // Deletes exactly one bill, identified by its immutable id.
   //
@@ -215,6 +282,31 @@ export default function SalesHistory({ database, onUpdateDatabase, onBack, onPri
     if (confirm(`நிச்சயமாக இந்த பில்லை நீக்க வேண்டுமா?\nAre you sure you want to delete Bill No ${invoiceNo}?`)) {
       const txToDelete = transactions.find(t => t.id === tx.id);
       if (!txToDelete) return;
+
+      if (isArchivedView && loadedArchive) {
+        const change = prepareArchivedBillDelete({
+          archive: loadedArchive,
+          database,
+          billId: tx.id
+        });
+        if (!change) return;
+        const archiveSaved = await writeArchive(selectedPeriod, change.updatedArchive);
+        if (archiveSaved !== true) {
+          alert('சேமிப்பு தோல்வி! பழைய ஆண்டு பில் நீக்கப்படவில்லை.\nDELETE FAILED - archived bill was NOT removed.');
+          return;
+        }
+        const dbSaved = await onUpdateDatabase(change.updatedDatabase);
+        if (dbSaved === true) {
+          setLoadedArchive(change.updatedArchive);
+          setArchives((prev) => prev.map((a) => (
+            a.period === selectedPeriod
+              ? { ...a, count: change.updatedArchive.count, netTotal: change.updatedArchive.netTotal }
+              : a
+          )));
+          logInfo(`Deleted archived bill id ${tx.id} (FY ${selectedPeriod}, No #${invoiceNo}, ${txToDelete.date}).`);
+        }
+        return;
+      }
 
       const change = prepareBillDeletion(database, tx.id);
       const saved = await onUpdateDatabase(change);
@@ -316,26 +408,36 @@ export default function SalesHistory({ database, onUpdateDatabase, onBack, onPri
       {/* KPI summaries row */}
       {(() => {
         const todayDbFormatted = getTodayDbDate();
-        const todayTransactions = transactions.filter(t => t.date === todayDbFormatted);
-        const todayBillsCount = todayTransactions.length;
-        const todayTotalRevenue = todayTransactions.reduce((sum, t) => sum + t.netTotal, 0);
+        const kpiTransactions = isArchivedView
+          ? transactions
+          : transactions.filter(t => t.date === todayDbFormatted);
+        const kpiCount = kpiTransactions.length;
+        const kpiRevenue = kpiTransactions.reduce((sum, t) => sum + (Number(t.netTotal) || 0), 0);
 
         return (
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px', marginBottom: '20px' }}>
             
             <div className="pos-card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <div style={{ display: 'flex', flexDirection: 'column' }}>
-                <span style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>இன்றைய விற்பனைகள் / Today's Bills Count</span>
-                <span style={{ fontSize: '24px', fontWeight: 'bold', fontFamily: 'var(--font-mono)' }}>{todayBillsCount}</span>
+                <span style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>
+                  {isArchivedView
+                    ? `FY ${selectedPeriod} மொத்த பில்கள் / Archived Year Bills`
+                    : `இன்றைய விற்பனைகள் / Today's Bills Count`}
+                </span>
+                <span style={{ fontSize: '24px', fontWeight: 'bold', fontFamily: 'var(--font-mono)' }}>{kpiCount}</span>
               </div>
               <RefreshCw size={24} style={{ color: 'var(--primary)' }} />
             </div>
 
             <div className="pos-card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <div style={{ display: 'flex', flexDirection: 'column' }}>
-                <span style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>இன்றைய மொத்த வரவு / Today's Total Revenue</span>
+                <span style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>
+                  {isArchivedView
+                    ? `FY ${selectedPeriod} மொத்த வரவு / Archived Year Revenue`
+                    : `இன்றைய மொத்த வரவு / Today's Total Revenue`}
+                </span>
                 <span style={{ fontSize: '24px', fontWeight: 'bold', color: 'var(--success)', fontFamily: 'var(--font-mono)' }}>
-                  ₹{todayTotalRevenue.toFixed(2)}
+                  ₹{kpiRevenue.toFixed(2)}
                 </span>
               </div>
               <DollarSign size={24} style={{ color: 'var(--success)' }} />
@@ -349,7 +451,30 @@ export default function SalesHistory({ database, onUpdateDatabase, onBack, onPri
       <div className="pos-card" style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
         
         {/* Filters Bar */}
-        <div style={{ display: 'flex', gap: '12px', marginBottom: '15px' }}>
+        <div style={{ display: 'flex', gap: '12px', marginBottom: '15px', alignItems: 'center' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+            <Archive size={16} style={{ color: isArchivedView ? '#b45309' : 'var(--primary)' }} />
+            <select
+              aria-label="Financial Year"
+              className="pos-input"
+              style={{
+                width: '220px',
+                fontWeight: '700',
+                borderColor: isArchivedView ? '#d97706' : undefined,
+                backgroundColor: isArchivedView ? '#fffbeb' : '#ffffff'
+              }}
+              value={selectedPeriod}
+              onChange={(e) => handlePeriodChange(e.target.value)}
+            >
+              <option value="current">நடப்பு ஆண்டு / FY {currentFY.period} (Live)</option>
+              {archives.map((a) => (
+                <option key={a.period} value={a.period}>
+                  FY {a.period} ({a.count} bills)
+                </option>
+              ))}
+            </select>
+          </div>
+
           <div style={{ position: 'relative', flex: 1 }}>
             <span style={{ position: 'absolute', left: '12px', top: '10px', color: 'var(--text-secondary)' }}>
               <Search size={16} />
@@ -400,12 +525,26 @@ export default function SalesHistory({ database, onUpdateDatabase, onBack, onPri
               </tr>
             </thead>
             <tbody>
-              {filteredTransactions.slice(0, visibleCount).map(t => {
+              {archiveLoading && (
+                <tr>
+                  <td colSpan="11" style={{ textAlign: 'center', padding: '40px', color: 'var(--text-secondary)' }}>
+                    பழைய ஆண்டு பில்கள் ஏற்றப்படுகிறது... / Loading archived FY {selectedPeriod}...
+                  </td>
+                </tr>
+              )}
+              {!archiveLoading && archiveError && (
+                <tr>
+                  <td colSpan="11" style={{ textAlign: 'center', padding: '40px', color: 'var(--error)' }}>
+                    கோப்பு திறக்க முடியவில்லை / Could not load archive: {archiveError}
+                  </td>
+                </tr>
+              )}
+              {!archiveLoading && !archiveError && filteredTransactions.slice(0, visibleCount).map(t => {
                 const cred = t.netTotal - t.advance;
                 const totalCharges = (t.rent || 0) + (t.coolie || 0);
                 
                 return (
-                  <tr key={t.invoiceNo}>
+                  <tr key={t.id || t.invoiceNo}>
                     <td style={{ fontFamily: 'var(--font-mono)', fontWeight: 'bold' }}>{t.invoiceNo}</td>
                     <td>{t.date} | {t.time}</td>
                     <td>
@@ -427,6 +566,15 @@ export default function SalesHistory({ database, onUpdateDatabase, onBack, onPri
                       <button className="btn-secondary" style={{ padding: '6px 12px', fontSize: '12px' }} onClick={() => setViewingBillDetails(t)}>
                         பார்க்க / View
                       </button>
+                      {isArchivedView && onEditArchivedBill && (
+                        <button
+                          className="btn-secondary"
+                          style={{ padding: '6px 12px', fontSize: '12px', borderColor: '#d97706', color: '#b45309' }}
+                          onClick={() => onEditArchivedBill(selectedPeriod, loadedArchive, t)}
+                        >
+                          <Edit size={12} /> திருத்து / Edit
+                        </button>
+                      )}
                       <button className="btn-secondary" style={{ padding: '6px 12px', fontSize: '12px' }} onClick={() => onPrintReceipt(t, 'tamil')}>
                         <Printer size={12} /> அச்சிடு / Print
                       </button>
@@ -437,7 +585,7 @@ export default function SalesHistory({ database, onUpdateDatabase, onBack, onPri
                   </tr>
                 );
               })}
-              {filteredTransactions.length === 0 && (
+              {!archiveLoading && !archiveError && filteredTransactions.length === 0 && (
                 <tr>
                   <td colSpan="11" style={{ textAlign: 'center', padding: '40px', color: 'var(--text-secondary)' }}>
                     விற்பனை பதிவுகள் எதுவும் இல்லை / No transaction records found.
@@ -881,6 +1029,19 @@ export default function SalesHistory({ database, onUpdateDatabase, onBack, onPri
 
             {/* Modal Footer Controls */}
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', borderTop: '1px solid var(--border-color)', paddingTop: '12px' }}>
+              {isArchivedView && onEditArchivedBill && (
+                <button
+                  className="btn-secondary"
+                  style={{ padding: '8px 16px', borderColor: '#d97706', color: '#b45309', fontWeight: 'bold' }}
+                  onClick={() => {
+                    const bill = viewingBillDetails;
+                    setViewingBillDetails(null);
+                    onEditArchivedBill(selectedPeriod, loadedArchive, bill);
+                  }}
+                >
+                  <Edit size={14} /> திருத்து / Edit
+                </button>
+              )}
               <button 
                 className="btn-primary" 
                 style={{ padding: '8px 16px', background: 'var(--success)', color: '#ffffff', fontWeight: 'bold' }}

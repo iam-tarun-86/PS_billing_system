@@ -60,5 +60,47 @@ export const tauriAPI = {
 
   onLogout: async () => {
     // Keep window maximized on logout to prevent dimensions shifting on the login screen
+  },
+
+  listArchives: async () => {
+    try {
+      return await invoke('archive_list');
+    } catch (err) {
+      console.error('Tauri archive_list command failed:', err);
+      throw err;
+    }
+  },
+
+  readArchive: async (period) => {
+    try {
+      return await invoke('archive_read', { period });
+    } catch (err) {
+      console.error('Tauri archive_read command failed:', err);
+      throw err;
+    }
+  },
+
+  writeArchive: async (period, data) => {
+    try {
+      const res = await invoke('archive_write', { period, data });
+      return { success: res };
+    } catch (err) {
+      console.error('Tauri archive_write command failed:', err);
+      return { success: false, error: err.message || err };
+    }
+  },
+
+  rolloverYear: async (period, archiveData, updatedDb) => {
+    try {
+      const res = await invoke('archive_rollover', {
+        period,
+        archiveData,
+        updatedDb
+      });
+      return { success: res };
+    } catch (err) {
+      console.error('Tauri archive_rollover command failed:', err);
+      return { success: false, error: err.message || err };
+    }
   }
 };

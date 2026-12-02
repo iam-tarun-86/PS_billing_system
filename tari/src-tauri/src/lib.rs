@@ -1,9 +1,11 @@
 use tauri::{AppHandle, Manager};
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use serde_json::Value;
+use std::time::{Duration, SystemTime};
+use serde_json::{json, Value};
 
 /// Serialises database writes. Tauri runs commands on a thread pool, so two quick saves
 /// could otherwise interleave inside db_write and leave a half-written file behind.
@@ -11,6 +13,7 @@ use serde_json::Value;
 struct DbLock(Mutex<()>);
 
 const DAILY_BACKUPS_TO_KEEP: usize = 7;
+const DAILY_BACKUP_MIN_INTERVAL_SECS: u64 = 15 * 60;
 
 fn app_dir(app: &AppHandle) -> PathBuf {
   let path = app.path().app_data_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -30,6 +33,27 @@ fn get_backup_dir(app: &AppHandle) -> PathBuf {
   let path = app_dir(app).join("backups");
   let _ = fs::create_dir_all(&path);
   path
+}
+
+fn get_archive_dir(app: &AppHandle) -> PathBuf {
+  let path = app_dir(app).join("archives");
+  let _ = fs::create_dir_all(&path);
+  path
+}
+
+fn validate_period(period: &str) -> Result<(), String> {
+  if period.len() < 4 || period.len() > 16 {
+    return Err(format!("Invalid archive period '{}'", period));
+  }
+  if !period.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+    return Err(format!("Invalid archive period '{}'", period));
+  }
+  Ok(())
+}
+
+fn archive_file_path(dir: &Path, period: &str) -> Result<PathBuf, String> {
+  validate_period(period)?;
+  Ok(dir.join(format!("bills_{}.json", period)))
 }
 
 // Production logger write function with 1MB rotation limits
@@ -87,9 +111,20 @@ fn refresh_backups(app: &AppHandle, db_path: &Path, log_path: &PathBuf) {
   let now = chrono::Local::now();
 
   let daily = dir.join(format!("database-{}.json", now.format("%Y-%m-%d")));
-  if let Err(e) = fs::copy(db_path, &daily) {
-    write_log_file(log_path, "error", &format!("Daily backup failed: {}", e));
-    return;
+  let should_refresh_daily = match fs::metadata(&daily).and_then(|m| m.modified()) {
+    Ok(modified) => SystemTime::now()
+      .duration_since(modified)
+      .map(|age| age >= Duration::from_secs(DAILY_BACKUP_MIN_INTERVAL_SECS))
+      .unwrap_or(true),
+    Err(_) => true,
+  };
+
+  if should_refresh_daily {
+    if let Err(e) = fs::copy(db_path, &daily) {
+      write_log_file(log_path, "error", &format!("Daily backup failed: {}", e));
+      return;
+    }
+    prune_daily_backups(&dir, log_path);
   }
 
   let monthly = dir.join(format!("database-monthly-{}.json", now.format("%Y-%m")));
@@ -98,8 +133,6 @@ fn refresh_backups(app: &AppHandle, db_path: &Path, log_path: &PathBuf) {
       write_log_file(log_path, "error", &format!("Monthly backup failed: {}", e));
     }
   }
-
-  prune_daily_backups(&dir, log_path);
 }
 
 fn prune_daily_backups(dir: &Path, log_path: &PathBuf) {
@@ -272,6 +305,239 @@ fn print_silent(app: AppHandle) -> Result<bool, String> {
   }
 }
 
+fn list_archives_in_dir(dir: &Path) -> Result<Vec<Value>, String> {
+  if !dir.exists() {
+    return Ok(Vec::new());
+  }
+  let mut summaries: Vec<(String, Value)> = Vec::new();
+  let entries = fs::read_dir(dir).map_err(|e| e.to_string())?;
+  for entry in entries.filter_map(|e| e.ok()) {
+    let path = entry.path();
+    let name = match path.file_name().and_then(|n| n.to_str()) {
+      Some(n) => n,
+      None => continue,
+    };
+    if !name.starts_with("bills_") || !name.ends_with(".json") {
+      continue;
+    }
+    let period_from_name = &name["bills_".len()..name.len() - ".json".len()];
+    if validate_period(period_from_name).is_err() {
+      continue;
+    }
+    let content = match fs::read_to_string(&path) {
+      Ok(c) => c,
+      Err(_) => continue,
+    };
+    let parsed: Value = match serde_json::from_str(&content) {
+      Ok(v) => v,
+      Err(_) => continue,
+    };
+    let period = parsed
+      .get("period")
+      .and_then(|v| v.as_str())
+      .unwrap_or(period_from_name)
+      .to_string();
+    let count = parsed
+      .get("transactions")
+      .and_then(|v| v.as_array())
+      .map(|a| a.len())
+      .unwrap_or_else(|| parsed.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize);
+    let net_total = parsed
+      .get("netTotal")
+      .and_then(|v| v.as_f64())
+      .unwrap_or(0.0);
+    let summary = json!({
+      "period": period,
+      "startDate": parsed.get("startDate").and_then(|v| v.as_str()).unwrap_or(""),
+      "endDate": parsed.get("endDate").and_then(|v| v.as_str()).unwrap_or(""),
+      "archivedAt": parsed.get("archivedAt").and_then(|v| v.as_str()).unwrap_or(""),
+      "count": count,
+      "netTotal": net_total
+    });
+    summaries.push((period, summary));
+  }
+  // Newest financial year first
+  summaries.sort_by(|a, b| b.0.cmp(&a.0));
+  Ok(summaries.into_iter().map(|(_, v)| v).collect())
+}
+
+fn read_archive_from_dir(dir: &Path, period: &str) -> Result<Value, String> {
+  let path = archive_file_path(dir, period)?;
+  if !path.exists() {
+    return Err(format!("Archive for period '{}' not found", period));
+  }
+  let content = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+  serde_json::from_str::<Value>(&content).map_err(|e| e.to_string())
+}
+
+fn write_archive_to_dir(dir: &Path, period: &str, data: &Value) -> Result<bool, String> {
+  fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+  let path = archive_file_path(dir, period)?;
+  let content = serde_json::to_string(data).map_err(|e| e.to_string())?;
+  write_file_atomic(&path, &content)?;
+  Ok(true)
+}
+
+fn merge_archive_payload(existing: Option<Value>, incoming: &Value) -> Value {
+  let mut merged = incoming.clone();
+  let incoming_txs = incoming
+    .get("transactions")
+    .and_then(|v| v.as_array())
+    .cloned()
+    .unwrap_or_default();
+
+  let existing_txs = existing
+    .as_ref()
+    .and_then(|e| e.get("transactions"))
+    .and_then(|v| v.as_array())
+    .cloned()
+    .unwrap_or_default();
+
+  if existing_txs.is_empty() {
+    return merged;
+  }
+
+  let incoming_ids: HashSet<String> = incoming_txs
+    .iter()
+    .filter_map(|tx| tx.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
+    .collect();
+
+  let mut combined: Vec<Value> = existing_txs
+    .into_iter()
+    .filter(|tx| {
+      tx.get("id")
+        .and_then(|v| v.as_str())
+        .map(|id| !incoming_ids.contains(id))
+        .unwrap_or(true)
+    })
+    .collect();
+  combined.extend(incoming_txs);
+
+  let sum: f64 = combined
+    .iter()
+    .map(|tx| tx.get("netTotal").and_then(|v| v.as_f64()).unwrap_or(0.0))
+    .sum();
+  let rounded_sum = (sum * 100.0).round() / 100.0;
+
+  if let Some(obj) = merged.as_object_mut() {
+    obj.insert("count".to_string(), json!(combined.len()));
+    obj.insert("netTotal".to_string(), json!(rounded_sum));
+    obj.insert("transactions".to_string(), Value::Array(combined));
+  }
+  merged
+}
+
+fn rollover_in_dirs(
+  db_path: &Path,
+  archive_dir: &Path,
+  backup_dir: &Path,
+  log_path: &PathBuf,
+  period: &str,
+  archive_data: &Value,
+  updated_db: &Value,
+) -> Result<bool, String> {
+  validate_period(period)?;
+  fs::create_dir_all(archive_dir).map_err(|e| e.to_string())?;
+  fs::create_dir_all(backup_dir).map_err(|e| e.to_string())?;
+
+  // 1. Always preserve a full pre-rollover snapshot before modifying any file.
+  if db_path.exists() {
+    let stamp = chrono::Local::now().format("%Y-%m-%d_%H%M%S");
+    let pre_backup = backup_dir.join(format!("pre-rollover-{}-{}.json", period, stamp));
+    fs::copy(db_path, &pre_backup)
+      .map_err(|e| format!("Pre-rollover backup failed: {}", e))?;
+  }
+
+  // 2. Merge safely if an archive for this period already exists, then write atomically.
+  let archive_path = archive_file_path(archive_dir, period)?;
+  let existing_archive = if archive_path.exists() {
+    fs::read_to_string(&archive_path)
+      .ok()
+      .and_then(|c| serde_json::from_str::<Value>(&c).ok())
+  } else {
+    None
+  };
+  let final_archive = merge_archive_payload(existing_archive, archive_data);
+  let archive_text = serde_json::to_string(&final_archive).map_err(|e| e.to_string())?;
+  write_file_atomic(&archive_path, &archive_text)?;
+
+  // 3. Only after the archive is durably on disk, commit the trimmed live database.
+  let db_text = serde_json::to_string(updated_db).map_err(|e| e.to_string())?;
+  write_file_atomic(db_path, &db_text)?;
+
+  write_log_file(
+    log_path,
+    "info",
+    &format!(
+      "Year-end rollover completed for period {} (archive {} bytes, live db {} bytes)",
+      period,
+      archive_text.len(),
+      db_text.len()
+    ),
+  );
+  Ok(true)
+}
+
+// 5. List Closed-Year Archives
+#[tauri::command]
+fn archive_list(app: AppHandle) -> Result<Vec<Value>, String> {
+  let dir = get_archive_dir(&app);
+  list_archives_in_dir(&dir)
+}
+
+// 6. Read One Closed-Year Archive
+#[tauri::command]
+fn archive_read(app: AppHandle, period: String) -> Result<Value, String> {
+  let dir = get_archive_dir(&app);
+  read_archive_from_dir(&dir, &period)
+}
+
+// 7. Write Updated Closed-Year Archive (for edit/delete of archived bills)
+#[tauri::command]
+fn archive_write(
+  app: AppHandle,
+  state: tauri::State<DbLock>,
+  period: String,
+  data: Value,
+) -> Result<bool, String> {
+  let _guard = state.0.lock().map_err(|e| e.to_string())?;
+  let dir = get_archive_dir(&app);
+  let log_path = get_log_path(&app);
+  write_archive_to_dir(&dir, &period, &data)?;
+  write_log_file(
+    &log_path,
+    "info",
+    &format!("Archive '{}' updated atomically", period),
+  );
+  Ok(true)
+}
+
+// 8. Atomic Year-End Rollover Command
+#[tauri::command]
+fn archive_rollover(
+  app: AppHandle,
+  state: tauri::State<DbLock>,
+  period: String,
+  archive_data: Value,
+  updated_db: Value,
+) -> Result<bool, String> {
+  let _guard = state.0.lock().map_err(|e| e.to_string())?;
+  let db_path = get_db_path(&app);
+  let archive_dir = get_archive_dir(&app);
+  let backup_dir = get_backup_dir(&app);
+  let log_path = get_log_path(&app);
+
+  rollover_in_dirs(
+    &db_path,
+    &archive_dir,
+    &backup_dir,
+    &log_path,
+    &period,
+    &archive_data,
+    &updated_db,
+  )
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
   tauri::Builder::default()
@@ -290,7 +556,11 @@ pub fn run() {
       db_read,
       db_write,
       log_message,
-      print_silent
+      print_silent,
+      archive_list,
+      archive_read,
+      archive_write,
+      archive_rollover
     ])
     .run(tauri::generate_context!())
     .expect("error while running tauri application");
@@ -375,6 +645,92 @@ mod tests {
 
     let count = fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).count();
     assert_eq!(count, 3);
+
+    let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn validate_period_rejects_traversal_and_accepts_fy() {
+    assert!(validate_period("2026-27").is_ok());
+    assert!(validate_period("2025-26").is_ok());
+    assert!(validate_period("../etc").is_err());
+    assert!(validate_period("2026/27").is_err());
+    assert!(validate_period("2026\\27").is_err());
+    assert!(validate_period("").is_err());
+    assert!(validate_period("abc").is_err());
+  }
+
+  #[test]
+  fn rollover_creates_backup_writes_archive_and_merges_without_data_loss() {
+    let dir = scratch("rollover");
+    let db_path = dir.join("database.json");
+    let archive_dir = dir.join("archives");
+    let backup_dir = dir.join("backups");
+    let log_path = dir.join("app.log");
+
+    write_file_atomic(&db_path, r#"{"products":[{"code":"M47"}],"transactions":[{"id":"b1","netTotal":100}]}"#).unwrap();
+
+    let first_archive = json!({
+      "period": "2026-27",
+      "startDate": "01/04/2026",
+      "endDate": "31/03/2027",
+      "count": 1,
+      "netTotal": 100.0,
+      "transactions": [{ "id": "b1", "netTotal": 100.0 }]
+    });
+    let trimmed_db = json!({
+      "products": [{ "code": "M47" }],
+      "transactions": []
+    });
+
+    rollover_in_dirs(&db_path, &archive_dir, &backup_dir, &log_path, "2026-27", &first_archive, &trimmed_db).unwrap();
+
+    // Backup exists
+    let backups: Vec<_> = fs::read_dir(&backup_dir).unwrap().filter_map(|e| e.ok()).collect();
+    assert_eq!(backups.len(), 1);
+    assert!(backups[0].file_name().to_string_lossy().starts_with("pre-rollover-2026-27-"));
+
+    // Live DB trimmed
+    let live: Value = serde_json::from_str(&fs::read_to_string(&db_path).unwrap()).unwrap();
+    assert_eq!(live["transactions"].as_array().unwrap().len(), 0);
+
+    // Second rollover into the same period merges without overwriting b1
+    let second_archive = json!({
+      "period": "2026-27",
+      "startDate": "01/04/2026",
+      "endDate": "31/03/2027",
+      "count": 1,
+      "netTotal": 50.0,
+      "transactions": [{ "id": "b2", "netTotal": 50.0 }]
+    });
+    rollover_in_dirs(&db_path, &archive_dir, &backup_dir, &log_path, "2026-27", &second_archive, &trimmed_db).unwrap();
+
+    let read_back = read_archive_from_dir(&archive_dir, "2026-27").unwrap();
+    assert_eq!(read_back["count"], 2);
+    assert_eq!(read_back["netTotal"], 150.0);
+    assert_eq!(read_back["transactions"].as_array().unwrap().len(), 2);
+
+    let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn archive_list_returns_newest_first() {
+    let dir = scratch("archive_list");
+    write_archive_to_dir(&dir, "2025-26", &json!({
+      "period": "2025-26", "startDate": "01/04/2025", "endDate": "31/03/2026",
+      "count": 2, "netTotal": 200.0, "transactions": [{ "id": "1" }, { "id": "2" }]
+    })).unwrap();
+    write_archive_to_dir(&dir, "2026-27", &json!({
+      "period": "2026-27", "startDate": "01/04/2026", "endDate": "31/03/2027",
+      "count": 1, "netTotal": 500.0, "transactions": [{ "id": "3" }]
+    })).unwrap();
+
+    let list = list_archives_in_dir(&dir).unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0]["period"], "2026-27");
+    assert_eq!(list[0]["count"], 1);
+    assert_eq!(list[1]["period"], "2025-26");
+    assert_eq!(list[1]["count"], 2);
 
     let _ = fs::remove_dir_all(&dir);
   }

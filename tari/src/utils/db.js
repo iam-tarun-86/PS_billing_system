@@ -9,7 +9,7 @@ const DEFAULT_SETTINGS = {
 };
 
 import { isTauri, tauriAPI } from './tauriBridge';
-import { normalizeDatabase } from './normalize';
+import { indexProducts, normalizeDatabase, normalizeTransaction } from './normalize';
 
 const loadRawDatabase = async () => {
   if (isTauri()) {
@@ -490,6 +490,100 @@ export const writeDatabase = async (data) => {
     return true;
   } catch (err) {
     console.error('Local db-write failed', err);
+    return false;
+  }
+};
+
+const ARCHIVE_PREFIX = 'express_bill_archive_';
+
+export const listArchives = async () => {
+  if (isTauri()) {
+    try {
+      return await tauriAPI.listArchives();
+    } catch (err) {
+      console.error('Tauri archive list failed', err);
+      return [];
+    }
+  }
+
+  const summaries = [];
+  for (let i = 0; i < localStorage.length; i++) {
+    const key = localStorage.key(i);
+    if (!key || !key.startsWith(ARCHIVE_PREFIX)) continue;
+    try {
+      const parsed = JSON.parse(localStorage.getItem(key));
+      summaries.push({
+        period: parsed.period || key.slice(ARCHIVE_PREFIX.length),
+        startDate: parsed.startDate || '',
+        endDate: parsed.endDate || '',
+        archivedAt: parsed.archivedAt || '',
+        count: Array.isArray(parsed.transactions) ? parsed.transactions.length : (parsed.count || 0),
+        netTotal: Number(parsed.netTotal) || 0
+      });
+    } catch (e) {
+      console.error('Invalid local archive entry', key, e);
+    }
+  }
+  return summaries.sort((a, b) => String(b.period).localeCompare(String(a.period)));
+};
+
+export const readArchive = async (period, products = []) => {
+  let raw = null;
+  if (isTauri()) {
+    raw = await tauriAPI.readArchive(period);
+  } else {
+    const item = localStorage.getItem(ARCHIVE_PREFIX + period);
+    if (!item) throw new Error(`Archive for period '${period}' not found`);
+    raw = JSON.parse(item);
+  }
+
+  const productsByCode = indexProducts(products);
+  const transactions = Array.isArray(raw.transactions)
+    ? raw.transactions.map((tx, i) => normalizeTransaction(tx, productsByCode, i)).filter(Boolean)
+    : [];
+
+  return { ...raw, count: transactions.length, transactions };
+};
+
+export const writeArchive = async (period, data) => {
+  if (isTauri()) {
+    try {
+      const res = await tauriAPI.writeArchive(period, data);
+      if (res.success) return true;
+      console.error('Tauri archive-write reported failure', res.error);
+    } catch (err) {
+      console.error('Tauri archive-write threw', err);
+    }
+    return false;
+  }
+
+  try {
+    localStorage.setItem(ARCHIVE_PREFIX + period, JSON.stringify(data));
+    return true;
+  } catch (err) {
+    console.error('Local archive-write failed', err);
+    return false;
+  }
+};
+
+export const rolloverYear = async (period, archiveData, updatedDb) => {
+  if (isTauri()) {
+    try {
+      const res = await tauriAPI.rolloverYear(period, archiveData, updatedDb);
+      if (res.success) return true;
+      console.error('Tauri archive-rollover reported failure', res.error);
+    } catch (err) {
+      console.error('Tauri archive-rollover threw', err);
+    }
+    return false;
+  }
+
+  try {
+    localStorage.setItem(ARCHIVE_PREFIX + period, JSON.stringify(archiveData));
+    localStorage.setItem('express_bill_db', JSON.stringify(updatedDb));
+    return true;
+  } catch (err) {
+    console.error('Local rollover failed', err);
     return false;
   }
 };

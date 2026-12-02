@@ -1,7 +1,8 @@
-import { createEmptyRow, getBillItems, isProductLoaded, markProductLoaded } from '../billing/drafts';
+import { createEmptyRow, getBillItems, isProductLoaded, markProductLoaded, transactionToDraft } from '../billing/drafts';
 import { useBillHistory } from '../billing/useBillHistory';
 import { useBillingKeyboard } from '../billing/useBillingKeyboard';
 import { getNextBillNumber as nextBillNumberFor, getTodayDateString, prepareBillSave } from '../billing/transactions';
+import { prepareArchivedBillEdit } from '../billing/yearEnd';
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { Search, Save, Trash2, Moon, Sun, ShoppingCart, User, Key, Database, Archive, Folder, LogOut } from 'lucide-react';
 import { isTauri, tauriAPI } from '../utils/tauriBridge';
@@ -16,7 +17,10 @@ export default function BillingDashboard({
   onNavigateToInventory, 
   onNavigateToHistory,
   onPrintReceipt,
-  isPrintModalOpen
+  isPrintModalOpen,
+  archivedEditTarget = null,
+  onSaveArchivedBill = null,
+  onExitArchivedEdit = null
 }) {
   const logInfo = (msg) => {
     if (isTauri()) {
@@ -130,6 +134,10 @@ export default function BillingDashboard({
   const isSavingRef = useRef(false);
   const [isSaving, setIsSaving] = useState(false);
 
+  const isArchivedMode = !!archivedEditTarget;
+  const [isEditingArchived, setIsEditingArchived] = useState(!!archivedEditTarget);
+  const loadedArchiveIdRef = useRef(null);
+
   const history = useBillHistory({
     transactions: database.transactions || [],
     draft: { billItems, activeRowIndex, activeColumn, customerType, customerName,
@@ -142,6 +150,32 @@ export default function BillingDashboard({
   const { viewingTxIndex, isEditingSavedBill, draftBill, activeBottomBtnIndex,
     startNewBill: handleClearBill, startEdit: handleStartEditSavedBill,
     previous: viewPreviousBill, next: viewNextBill, restoreDraft } = history;
+
+  const isReadOnlyGrid = isArchivedMode
+    ? !isEditingArchived
+    : (viewingTxIndex !== null && !isEditingSavedBill);
+
+  // When opened from Sales History to edit a closed-year archived bill, hydrate the grid once.
+  useEffect(() => {
+    if (!archivedEditTarget) {
+      loadedArchiveIdRef.current = null;
+      return;
+    }
+    const targetId = `${archivedEditTarget.period}:${archivedEditTarget.invoice.id}`;
+    if (loadedArchiveIdRef.current === targetId) return;
+    loadedArchiveIdRef.current = targetId;
+
+    const draft = transactionToDraft(archivedEditTarget.invoice);
+    const rows = draft.billItems;
+    applyDraftFields({
+      ...draft,
+      billItems: !rows.length || rows[rows.length - 1].code !== '' ? [...rows, createEmptyRow()] : rows,
+      activeRowIndex: 0,
+      activeColumn: 'code'
+    });
+    setIsEditingArchived(true);
+    if (billingTableContainerRef.current) billingTableContainerRef.current.scrollTop = 0;
+  }, [archivedEditTarget]);
 
 
   // Digital clock update
@@ -161,16 +195,17 @@ export default function BillingDashboard({
   }, []);
 
   // Keep the on-screen bill number in step with the stored counter. Skipped while a
-  // saved bill is on screen, so viewing history never overwrites its printed number.
+  // saved or archived bill is on screen, so viewing history never overwrites its printed number.
   useEffect(() => {
     if (!database) return;
-    if (viewingTxIndex !== null) return;
+    if (viewingTxIndex !== null || isArchivedMode) return;
     setCustomerSlNo(getNextBillNumber().toString());
   }, [
     database?.settings?.billCounter?.date,
     database?.settings?.billCounter?.next,
     database?.transactions?.length,
-    viewingTxIndex
+    viewingTxIndex,
+    isArchivedMode
   ]);
 
   // Sync refs array length
@@ -756,6 +791,37 @@ export default function BillingDashboard({
     setIsSaving(true);
 
     try {
+      if (isArchivedMode && onSaveArchivedBill) {
+        const change = prepareArchivedBillEdit({
+          archive: archivedEditTarget.archive,
+          database,
+          billItems,
+          customer: {
+            name: customerName,
+            mobile: customerMobile,
+            address: `${addressLine1} ${addressLine2} ${addressLine3}`.trim()
+          },
+          charges: { discount, rent, coolie, advance },
+          originalBillId: archivedEditTarget.invoice.id
+        });
+        const saved = await onSaveArchivedBill(
+          archivedEditTarget.period,
+          change.updatedArchive,
+          change.updatedDatabase,
+          change.invoice
+        );
+        if (saved !== true) return;
+        setIsEditingArchived(false);
+        applyDraftFields({ ...transactionToDraft(change.invoice), activeRowIndex: -1 });
+        logInfo(`Saved archived bill edits for FY ${archivedEditTarget.period} Invoice #${change.invoice.invoiceNo}. Items: ${change.invoice.items.length}, Net Total: ₹${change.invoice.netTotal.toFixed(2)}`);
+        if (action === 'save') {
+          alert('பழைய ஆண்டு பில் திருத்தம் சேமிக்கப்பட்டது! / Archived bill edits saved successfully!');
+        } else {
+          onPrintReceipt(change.invoice, action);
+        }
+        return;
+      }
+
       const change = prepareBillSave({
         database, billItems,
         customer: { name: customerName, mobile: customerMobile,
@@ -825,19 +891,43 @@ export default function BillingDashboard({
     }
   };
 
+  const handleStartEditArchived = () => {
+    setIsEditingArchived(true);
+    const rows = billItems;
+    applyDraftFields({
+      billItems: !rows.length || rows[rows.length - 1].code !== '' ? [...rows, createEmptyRow()] : rows,
+      customerType, customerName, addressLine1, addressLine2, addressLine3, customerMobile,
+      discount, rent, coolie, advance, rwMode, pricingMode,
+      activeRowIndex: 0, activeColumn: 'code'
+    });
+    if (billingTableContainerRef.current) billingTableContainerRef.current.scrollTop = 0;
+  };
+
   useBillingKeyboard({
-    state: { mode: history.mode, row: activeRowIndex, column: activeColumn,
-      bottomButton: activeBottomBtnIndex, hasParkedDraft: !!draftBill,
+    state: {
+      mode: isArchivedMode ? (isEditingArchived ? 'editing' : 'viewing') : history.mode,
+      row: activeRowIndex, column: activeColumn,
+      bottomButton: activeBottomBtnIndex, hasParkedDraft: isArchivedMode ? false : !!draftBill,
       searchOpen: showSearchOverlay, printOpen: isPrintModalOpen,
-      duplicateOpen: duplicateState.isOpen, isSaving },
+      duplicateOpen: duplicateState.isOpen, isSaving
+    },
     refs: { code: codeRefs, qty: qtyRefs, rate: rateRefs, searchInput: searchInputRef,
       bottomButtons: bottomBtnRefs, saving: isSavingRef },
     commands: {
-      settle: handleSettleBill, clear: handleClearBill, closeSearch,
-      edit: handleStartEditSavedBill, previous: viewPreviousBill, next: viewNextBill,
+      settle: handleSettleBill,
+      clear: isArchivedMode
+        ? () => onExitArchivedEdit?.(archivedEditTarget.period)
+        : handleClearBill,
+      closeSearch,
+      edit: isArchivedMode ? handleStartEditArchived : handleStartEditSavedBill,
+      previous: isArchivedMode ? () => {} : viewPreviousBill,
+      next: isArchivedMode ? () => {} : viewNextBill,
       moveBottomButton: history.moveBottomButton,
       restoreParkedDraft: () => restoreDraft(draftBill),
-      printSaved: language => onPrintReceipt(database.transactions[viewingTxIndex], language)
+      printSaved: language => onPrintReceipt(
+        isArchivedMode ? archivedEditTarget.invoice : database.transactions[viewingTxIndex],
+        language
+      )
     }
   });
 
@@ -902,7 +992,31 @@ export default function BillingDashboard({
         </div>
       </header>
 
-      {/* ⚠️ VIEWING OLD BILL BANNER - removed as requested */}
+      {/* Archived Closed-Year Bill Edit Banner (only shown when editing an archived bill from History) */}
+      {isArchivedMode && (
+        <div style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          padding: '8px 20px',
+          background: '#fef3c7',
+          borderBottom: '2px solid #d97706',
+          color: '#92400e',
+          fontSize: '13px',
+          fontWeight: '700'
+        }}>
+          <span>
+            📦 பழைய ஆண்டு பில் / Archived Bill — FY {archivedEditTarget.period} · Bill #{archivedEditTarget.invoice.invoiceNo} ({archivedEditTarget.invoice.date})
+          </span>
+          <button
+            className="btn-secondary"
+            style={{ padding: '4px 12px', fontSize: '12px', borderColor: '#d97706', color: '#92400e' }}
+            onClick={() => onExitArchivedEdit?.(archivedEditTarget.period)}
+          >
+            ← History (Esc)
+          </button>
+        </div>
+      )}
 
       {/* Main Screen Panels split */}
       <div style={{ display: 'flex', flex: 1, overflow: 'hidden', padding: '12px', gap: '12px' }}>
@@ -928,7 +1042,9 @@ export default function BillingDashboard({
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                 <span className="input-label" style={{ fontSize: '10px' }}>தேதி / Date</span>
                 <span style={{ fontSize: '12px', fontWeight: '500', color: 'var(--text-secondary)' }}>
-                  {viewingTxIndex !== null ? database.transactions[viewingTxIndex].date : getTodayDateString()}
+                  {isArchivedMode
+                    ? archivedEditTarget.invoice.date
+                    : (viewingTxIndex !== null ? database.transactions[viewingTxIndex].date : getTodayDateString())}
                 </span>
               </div>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
@@ -939,7 +1055,7 @@ export default function BillingDashboard({
                   style={{ width: '80px', height: '28px', padding: '2px 8px' }} 
                   value={customerType}
                   onChange={(e) => setCustomerType(e.target.value)}
-                  readOnly={viewingTxIndex !== null && !isEditingSavedBill}
+                  readOnly={isReadOnlyGrid}
                 />
               </div>
             </div>
@@ -956,7 +1072,7 @@ export default function BillingDashboard({
                     style={{ height: '28px', padding: '2px 8px' }}
                     value={customerName}
                     onChange={(e) => setCustomerName(e.target.value)}
-                    readOnly={viewingTxIndex !== null && !isEditingSavedBill}
+                    readOnly={isReadOnlyGrid}
                   />
                 </div>
                 <div className="input-group">
@@ -968,7 +1084,7 @@ export default function BillingDashboard({
                     placeholder="994214XXXX"
                     value={customerMobile}
                     onChange={(e) => setCustomerMobile(e.target.value)}
-                    readOnly={viewingTxIndex !== null && !isEditingSavedBill}
+                    readOnly={isReadOnlyGrid}
                   />
                 </div>
               </div>
@@ -983,7 +1099,7 @@ export default function BillingDashboard({
                   placeholder="Street / Line 1"
                   value={addressLine1}
                   onChange={(e) => setAddressLine1(e.target.value)}
-                  readOnly={viewingTxIndex !== null && !isEditingSavedBill}
+                  readOnly={isReadOnlyGrid}
                 />
                 <input 
                   type="text" 
@@ -992,7 +1108,7 @@ export default function BillingDashboard({
                   placeholder="Village / Town"
                   value={addressLine2}
                   onChange={(e) => setAddressLine2(e.target.value)}
-                  readOnly={viewingTxIndex !== null && !isEditingSavedBill}
+                  readOnly={isReadOnlyGrid}
                 />
                 <input 
                   type="text" 
@@ -1001,7 +1117,7 @@ export default function BillingDashboard({
                   placeholder="District"
                   value={addressLine3}
                   onChange={(e) => setAddressLine3(e.target.value)}
-                  readOnly={viewingTxIndex !== null && !isEditingSavedBill}
+                  readOnly={isReadOnlyGrid}
                 />
               </div>
 
@@ -1037,13 +1153,13 @@ export default function BillingDashboard({
                           type="text" 
                           ref={el => codeRefs.current[index] = el}
                           className="pos-input mono" 
-                          style={{ border: (activeRowIndex === index && activeColumn === 'code' && (viewingTxIndex === null || isEditingSavedBill)) ? '1.5px solid var(--border-focus)' : 'none', background: 'transparent', padding: '2px', textTransform: 'uppercase' }}
+                          style={{ border: (activeRowIndex === index && activeColumn === 'code' && !isReadOnlyGrid) ? '1.5px solid var(--border-focus)' : 'none', background: 'transparent', padding: '2px', textTransform: 'uppercase' }}
                           value={item.code}
                           onChange={(e) => handleCellChange(index, 'code', e.target.value)}
                           onKeyDown={(e) => handleCellKeyDown(e, index, 'code')}
-                          onFocus={() => { if (viewingTxIndex === null || isEditingSavedBill) { setActiveRowIndex(index); setActiveColumn('code'); } }}
-                          readOnly={viewingTxIndex !== null && !isEditingSavedBill}
-                          tabIndex={viewingTxIndex !== null && !isEditingSavedBill ? -1 : undefined}
+                          onFocus={() => { if (!isReadOnlyGrid) { setActiveRowIndex(index); setActiveColumn('code'); } }}
+                          readOnly={isReadOnlyGrid}
+                          tabIndex={isReadOnlyGrid ? -1 : undefined}
                         />
                       </td>
                       <td style={{ fontWeight: '600' }}>
@@ -1066,7 +1182,7 @@ export default function BillingDashboard({
                           className="pos-input mono" 
                           style={{ 
                             textAlign: 'right', 
-                            border: (activeRowIndex === index && activeColumn === 'qty' && (viewingTxIndex === null || isEditingSavedBill)) ? '1.5px solid var(--border-focus)' : 'none', 
+                            border: (activeRowIndex === index && activeColumn === 'qty' && !isReadOnlyGrid) ? '1.5px solid var(--border-focus)' : 'none',
                             background: 'transparent', 
                             padding: '2px',
                             fontWeight: 'bold'
@@ -1074,9 +1190,9 @@ export default function BillingDashboard({
                           value={item.qty}
                           onChange={(e) => handleCellChange(index, 'qty', e.target.value)}
                           onKeyDown={(e) => handleCellKeyDown(e, index, 'qty')}
-                          onFocus={() => { if (viewingTxIndex === null || isEditingSavedBill) { setActiveRowIndex(index); setActiveColumn('qty'); } }}
-                          readOnly={viewingTxIndex !== null && !isEditingSavedBill}
-                          tabIndex={viewingTxIndex !== null && !isEditingSavedBill ? -1 : undefined}
+                          onFocus={() => { if (!isReadOnlyGrid) { setActiveRowIndex(index); setActiveColumn('qty'); } }}
+                          readOnly={isReadOnlyGrid}
+                          tabIndex={isReadOnlyGrid ? -1 : undefined}
                           onBlur={() => {
                             const updated = [...billItems];
                             const row = updated[index];
@@ -1102,16 +1218,16 @@ export default function BillingDashboard({
                           className="pos-input mono" 
                           style={{ 
                             textAlign: 'right', 
-                            border: (activeRowIndex === index && activeColumn === 'rate' && (viewingTxIndex === null || isEditingSavedBill)) ? '1.5px solid var(--border-focus)' : 'none', 
+                            border: (activeRowIndex === index && activeColumn === 'rate' && !isReadOnlyGrid) ? '1.5px solid var(--border-focus)' : 'none',
                             background: 'transparent', 
                             padding: '2px' 
                           }}
                           value={item.overridePrice}
                           onChange={(e) => handleCellChange(index, 'rate', e.target.value)}
                           onKeyDown={(e) => handleCellKeyDown(e, index, 'rate')}
-                          onFocus={() => { if (viewingTxIndex === null || isEditingSavedBill) { setActiveRowIndex(index); setActiveColumn('rate'); } }}
-                          readOnly={viewingTxIndex !== null && !isEditingSavedBill}
-                          tabIndex={viewingTxIndex !== null && !isEditingSavedBill ? -1 : undefined}
+                          onFocus={() => { if (!isReadOnlyGrid) { setActiveRowIndex(index); setActiveColumn('rate'); } }}
+                          readOnly={isReadOnlyGrid}
+                          tabIndex={isReadOnlyGrid ? -1 : undefined}
                           onBlur={() => {
                             const updated = [...billItems];
                             const row = updated[index];
@@ -1128,7 +1244,7 @@ export default function BillingDashboard({
                         ₹{(item.totalPrice || 0).toFixed(2)}
                       </td>
                       <td style={{ textAlign: 'center' }}>
-                        <button className="btn-ghost" style={{ padding: '2px', color: 'var(--error)' }} onClick={() => removeRow(index)} disabled={viewingTxIndex !== null && !isEditingSavedBill}>
+                        <button className="btn-ghost" style={{ padding: '2px', color: 'var(--error)' }} onClick={() => removeRow(index)} disabled={isReadOnlyGrid}>
                           <Trash2 size={13} />
                         </button>
                       </td>
@@ -1225,7 +1341,7 @@ export default function BillingDashboard({
 
           {/* Bottom Left Buttons Panel (Search & Exit & View/Edit controls) */}
           <div style={{ display: 'flex', gap: '15px', alignItems: 'center' }}>
-            {viewingTxIndex === null ? (
+            {viewingTxIndex === null && !isArchivedMode ? (
               <>
                 <button 
                   className="btn-secondary" 
@@ -1252,10 +1368,10 @@ export default function BillingDashboard({
                     outlineOffset: '2px'
                   }} 
                   onClick={() => {
-                    if (isEditingSavedBill) {
+                    if (isArchivedMode ? isEditingArchived : isEditingSavedBill) {
                       handleSettleBill('tamil');
                     } else {
-                      onPrintReceipt(database.transactions[viewingTxIndex], 'tamil');
+                      onPrintReceipt(isArchivedMode ? archivedEditTarget.invoice : database.transactions[viewingTxIndex], 'tamil');
                     }
                   }}
                 >
@@ -1273,17 +1389,17 @@ export default function BillingDashboard({
                     outlineOffset: '2px'
                   }} 
                   onClick={() => {
-                    if (isEditingSavedBill) {
+                    if (isArchivedMode ? isEditingArchived : isEditingSavedBill) {
                       handleSettleBill('english');
                     } else {
-                      onPrintReceipt(database.transactions[viewingTxIndex], 'english');
+                      onPrintReceipt(isArchivedMode ? archivedEditTarget.invoice : database.transactions[viewingTxIndex], 'english');
                     }
                   }}
                 >
                   English Print
                 </button>
                 
-                {isEditingSavedBill ? (
+                {(isArchivedMode ? isEditingArchived : isEditingSavedBill) ? (
                   <button 
                     ref={bottomBtnRefs.editSave}
                     className="btn-success" 
@@ -1309,7 +1425,7 @@ export default function BillingDashboard({
                       outline: activeBottomBtnIndex === 2 ? '3px solid var(--border-focus)' : 'none',
                       outlineOffset: '2px'
                     }} 
-                    onClick={handleStartEditSavedBill}
+                    onClick={isArchivedMode ? handleStartEditArchived : handleStartEditSavedBill}
                   >
                     திருத்து / Edit
                   </button>
