@@ -4,7 +4,7 @@ import { useBillingKeyboard } from '../billing/useBillingKeyboard';
 import { getNextBillNumber as nextBillNumberFor, getTodayDateString, prepareBillSave } from '../billing/transactions';
 import { prepareArchivedBillEdit } from '../billing/yearEnd';
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { Search, Save, Trash2, Moon, Sun, ShoppingCart, User, Key, Database, Archive, Folder, LogOut } from 'lucide-react';
+import { Search, Save, Trash2, Moon, Sun, ShoppingCart, User, Key, Database, Archive, LogOut } from 'lucide-react';
 import { isTauri, tauriAPI } from '../utils/tauriBridge';
 import { calculateBillTotals, getCalculatedPrice } from '../billing/pricing';
 import { billingUnitLabel, unitLabel } from '../utils/units';
@@ -97,9 +97,6 @@ export default function BillingDashboard({
   const [showSearchOverlay, setShowSearchOverlay] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [highlightedSearchIndex, setHighlightedSearchIndex] = useState(0);
-
-  // Billing Hold Bins
-  const [heldBills, setHeldBills] = useState([]);
 
   const bottomBtnRefs = {
     tamilPrint: useRef(null),
@@ -671,58 +668,6 @@ export default function BillingDashboard({
   };
 
   const totals = calculateBillTotals({ items: billItems, discount, rent, coolie, advance });
-
-  // HOLD / RESUME BILLS
-  const handleHoldBill = () => {
-    const itemsToHold = billItems.filter(item => item.code !== '');
-    if (itemsToHold.length === 0) {
-      alert('காலியான பில்லை நிறுத்தி வைக்க முடியாது! / Cannot hold an empty bill!');
-      return;
-    }
-
-    const newHold = {
-      id: Date.now(),
-      time: new Date().toLocaleTimeString(),
-      items: itemsToHold,
-      customer: {
-        slNo: customerSlNo,
-        type: customerType,
-        name: customerName,
-        address1: addressLine1,
-        address2: addressLine2,
-        address3: addressLine3,
-        mobile: customerMobile
-      },
-      charges: { discount, rent, coolie, advance },
-      rwMode,
-      pricingMode
-    };
-
-    setHeldBills([...heldBills, newHold]);
-    handleClearBill();
-    alert('பில் நிறுத்தி வைக்கப்பட்டது! / Bill placed on hold!');
-  };
-
-  const handleResumeBill = (hold) => {
-    setBillItems([...hold.items, createEmptyRow()]);
-    setCustomerSlNo(hold.customer.slNo);
-    setCustomerType(hold.customer.type);
-    setCustomerName(hold.customer.name);
-    setAddressLine1(hold.customer.address1);
-    setAddressLine2(hold.customer.address2);
-    setAddressLine3(hold.customer.address3);
-    setCustomerMobile(hold.customer.mobile);
-    setDiscount(hold.charges.discount);
-    setRent(hold.charges.rent);
-    setCoolie(hold.charges.coolie);
-    setAdvance(hold.charges.advance);
-    setRwMode(hold.rwMode);
-    setPricingMode(hold.pricingMode);
-    
-    setHeldBills(heldBills.filter(h => h.id !== hold.id));
-    setActiveRowIndex(hold.items.length);
-    setActiveColumn('code');
-  };
 
   function applyDraftFields(draft) {
     setBillItems(draft.billItems);
@@ -1480,36 +1425,6 @@ export default function BillingDashboard({
             </h2>
           </div>
 
-          {/* Held Bills display */}
-          {heldBills.length > 0 && (
-            <div className="pos-card" style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '110px', overflowY: 'auto' }}>
-              <span className="input-label" style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '10px' }}>
-                <Folder size={12} /> நிறுத்தி வைத்தவை / Held Bills ({heldBills.length})
-              </span>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                {heldBills.map(h => (
-                  <div 
-                    key={h.id} 
-                    className="btn-secondary" 
-                    style={{ 
-                      padding: '4px 8px', 
-                      borderRadius: '4px', 
-                      display: 'flex', 
-                      justifyContent: 'space-between', 
-                      alignItems: 'center', 
-                      fontSize: '11px',
-                      cursor: 'pointer'
-                    }}
-                    onClick={() => handleResumeBill(h)}
-                  >
-                    <span>{h.customer.name}</span>
-                    <span style={{ fontFamily: 'var(--font-mono)' }}>{h.time}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
           {/* Today's Sales Stats Card */}
           {(() => {
             const stats = getTodayStats();
@@ -1616,7 +1531,7 @@ export default function BillingDashboard({
                 <span style={{ color: 'var(--primary)', fontWeight: 'bold' }}>Alt + D</span> <span>வரிசை நீக்க / Delete Row</span>
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <span style={{ color: 'var(--primary)', fontWeight: 'bold' }}>F2</span> <span>பொருள் தேட / Search Items</span>
+                <span style={{ color: 'var(--primary)', fontWeight: 'bold' }}>Enter</span> <span>பொருள் தேட / Search Items</span>
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                 <span style={{ color: 'var(--primary)', fontWeight: 'bold' }}>Esc</span> <span>தேடல் மூடுக / Close Search</span>

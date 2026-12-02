@@ -1160,11 +1160,12 @@ To prevent `database.json` from growing unboundedly (~35 MB/year) and slowing do
 - Rust backend (`tari/src-tauri/src/lib.rs`): Added mutex-locked commands `archive_list`, `archive_read`, `archive_write`, `archive_rollover`. Rollover saves `backups/pre-rollover-<period>-<stamp>.json` first, merges safely by bill `id` if the archive exists, writes `archives/bills_<period>.json` atomically (`sync_all()` + rename), then writes the trimmed `database.json`. Throttled repeated same-day `refresh_backups` copies to once per 15 minutes.
 - Frontend (`tari/src/billing/yearEnd.js`, `YearEndModal.jsx`, `App.jsx`, `SalesHistory.jsx`, `BillingDashboard.jsx`, `tauriBridge.js`, `db.js`, `transactions.js`):
   - Mandatory blocking `YearEndModal` on startup on/after April 1 when prior-year bills remain in `database.json` (blocks `Escape` and hotkeys; `Enter` confirms).
-  - `SalesHistory.jsx` adds a Financial Year selector (`Current Year` + archived years) with View, Reprint, Edit (badged archived-edit mode in `BillingDashboard`, updates archive + stock), and Delete (by `id` + stock restore).
+  - `SalesHistory.jsx` adds a Financial Year selector (`Current Year` + archived years) with View, Reprint, Edit (badged archived-edit mode in `BillingDashboard`, updates archive + stock), and Delete (by `id` + stock restore). Sales Trend Visualizer is also archive-aware (merges recent archives in Current Year, and charts the selected closed year with all 12 Apr-Mar months when viewing an archive).
+  - `BillingDashboard.jsx`: removed dead Hold-Bills state/handlers/JSX and fixed the Shortcuts legend label from `F2` to `Enter` for Search Items.
   - Live `PageUp`/`PageDown` stays scoped to the current year's bills.
-- Verification & Build: 70/70 Vitest tests pass, 6/6 Rust unit tests pass, `oxlint` 0 errors, `vite build` & `tauri build` succeeded.
-  - `ps-billing-system_latest_setup.exe`: 3,197,850 bytes, SHA256 `1126A16FC9C1DC5DF85E630324ECEB9A20315ED3DCFDF041FA77E85EAF298354`.
-  - `app.exe`: 10,818,048 bytes, SHA256 `A05CE7C92E768B568ACAEAC1E90AFDD5960B4A53C474AE6A220B71E232CF4B4C`.
+- Verification & Build: 71/71 Vitest tests pass, 6/6 Rust unit tests pass, `oxlint` 0 errors, `vite build` & `tauri build` succeeded.
+  - `ps-billing-system_latest_setup.exe`: 3,202,091 bytes, SHA256 `849F52AE5AAB6DBEF23DD8E7DC7205634F4C95C2F768687F68F8D859DFA5E5C3`.
+  - `app.exe`: 10,818,048 bytes, SHA256 `2D9D93A436433265BA4B1B968866F21E236AC6E5BA2075954A700C49D5C5C072`.
   - `father_wor_db/database.json` untouched.
 
 ========================================================================

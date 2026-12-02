@@ -771,11 +771,13 @@ User approved correcting the three saving gaps found in the follow-up audit, and
 - **Frontend & Domain (`tari/src/billing/yearEnd.js`, `YearEndModal.jsx`, `App.jsx`, `SalesHistory.jsx`, `BillingDashboard.jsx`, `tauriBridge.js`, `db.js`, `transactions.js`):**
   - Mandatory blocking `YearEndModal` triggers at startup on/after April 1 when prior-year bills exist in `database.json` (ignores `Escape` and billing hotkeys; `Enter` confirms). Does not appear during the active financial year.
   - `SalesHistory.jsx` adds a Financial Year dropdown (`Current Year` live + archived years) supporting View, Reprint, Edit (opens `BillingDashboard` in clearly badged archived-edit mode and reconciles product stock in `database.json`), and Delete (by immutable `id` + stock restore).
+  - Sales Trend Visualizer (`SalesHistory.jsx`) is archive-aware: in Current Year it merges recent archives (`archives.slice(0, 3)`) so cross-year/Yearly charts work across April 1; when viewing a closed year it visualizes that archive (showing all 12 Apr–Mar months in Monthly view).
+  - Cleaned up `BillingDashboard.jsx`: removed dead Hold-Bills state/handlers/JSX and updated the Shortcuts card label from `F2` to `Enter` for Search Items.
   - Live billing `PageUp`/`PageDown` remains scoped to the current year's bills only.
-- **Verification:** 70/70 Vitest checks pass (`year-end.test.js`, `year-end-ui.test.jsx` + all 63 existing tests); 6/6 Rust `cargo test --lib` unit tests pass; `oxlint` reports 0 errors; `vite build` and `tauri build` succeeded cleanly.
+- **Verification:** 71/71 Vitest checks pass (`year-end.test.js`, `year-end-ui.test.jsx` + all 63 existing tests); 6/6 Rust `cargo test --lib` unit tests pass; `oxlint` reports 0 errors; `vite build` and `tauri build` succeeded cleanly.
 - **Updated Installers (2 December 2026):**
-  - Root `ps-billing-system_latest_setup.exe`: **3,197,850 bytes**, SHA256 `1126A16FC9C1DC5DF85E630324ECEB9A20315ED3DCFDF041FA77E85EAF298354` (matches `tari/src-tauri/target/release/bundle/nsis/ps-billing-system_0.1.0_x64-setup.exe`).
-  - Release `app.exe`: **10,818,048 bytes**, SHA256 `A05CE7C92E768B568ACAEAC1E90AFDD5960B4A53C474AE6A220B71E232CF4B4C`.
+  - Root `ps-billing-system_latest_setup.exe`: **3,202,091 bytes**, SHA256 `849F52AE5AAB6DBEF23DD8E7DC7205634F4C95C2F768687F68F8D859DFA5E5C3` (matches `tari/src-tauri/target/release/bundle/nsis/ps-billing-system_0.1.0_x64-setup.exe`).
+  - Release `app.exe`: **10,818,048 bytes**, SHA256 `2D9D93A436433265BA4B1B968866F21E236AC6E5BA2075954A700C49D5C5C072`.
   - `father_wor_db/database.json` remains untouched (SHA256 `DA7BD4C147784DC9D1FDD263C8E23F383C4BD95521F653DFE0E409E678331CC0`).
 - **Store Upgrade Instructions:** Close the running app on the shop PC, transfer only `ps-billing-system_latest_setup.exe`, run it and choose **Add/Reinstall** if prompted (do NOT tick "Delete application data"). All existing products, prices, slabs, and bills remain intact.
 

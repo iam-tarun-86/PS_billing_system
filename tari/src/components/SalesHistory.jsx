@@ -67,6 +67,33 @@ export default function SalesHistory({
   const [hoveredIndex, setHoveredIndex] = useState(null);
   const [hoveredPosition, setHoveredPosition] = useState({ x: 0, y: 0 });
   const [viewingBillDetails, setViewingBillDetails] = useState(null);
+  const [recentArchiveTxs, setRecentArchiveTxs] = useState([]);
+
+  // Load up to the 3 most recent archives when the visualizer opens so cross-year
+  // charts (and Yearly comparisons) reflect closed-year sales seamlessly.
+  useEffect(() => {
+    if (!isVisualizerOpen || archives.length === 0) return;
+    let cancelled = false;
+    Promise.all(
+      archives.slice(0, 3).map((a) => readArchive(a.period, database.products).catch(() => null))
+    ).then((results) => {
+      if (cancelled) return;
+      const liveIds = new Set((database.transactions || []).map((t) => t.id).filter(Boolean));
+      const seenIds = new Set(liveIds);
+      const merged = [];
+      for (const arch of results) {
+        for (const tx of arch?.transactions || []) {
+          if (tx?.id) {
+            if (seenIds.has(tx.id)) continue;
+            seenIds.add(tx.id);
+          }
+          merged.push(tx);
+        }
+      }
+      setRecentArchiveTxs(merged);
+    });
+    return () => { cancelled = true; };
+  }, [isVisualizerOpen, archives, database.products, database.transactions]);
 
   // Load available closed-year archives on mount
   useEffect(() => {
@@ -149,28 +176,54 @@ export default function SalesHistory({
   }, [onBack, isPrintModalOpen, isVisualizerOpen, viewingBillDetails]);
 
   const parseTxDate = (t) => {
-    if (t.timestamp) {
-      return new Date(t.timestamp);
-    }
-    if (t.date) {
-      const parts = t.date.split('/');
+    if (t?.date) {
+      const parts = String(t.date).split('/');
       if (parts.length === 3) {
         const dd = parseInt(parts[0], 10);
         const mm = parseInt(parts[1], 10) - 1; // Month is 0-indexed
         const yyyy = parseInt(parts[2], 10);
-        return new Date(yyyy, mm, dd);
+        if (!isNaN(dd) && !isNaN(mm) && !isNaN(yyyy)) {
+          return new Date(yyyy, mm, dd);
+        }
       }
+    }
+    if (t?.timestamp) {
+      return new Date(t.timestamp);
     }
     return new Date();
   };
 
   const getVisualizerData = () => {
-    const allTxs = database.transactions || [];
+    const liveTxs = database.transactions || [];
+    const seenIds = new Set(liveTxs.map((t) => t.id).filter(Boolean));
+    const combinedTxs = [...liveTxs];
+    for (const tx of recentArchiveTxs) {
+      if (tx?.id && seenIds.has(tx.id)) continue;
+      if (tx?.id) seenIds.add(tx.id);
+      combinedTxs.push(tx);
+    }
+
+    const archivedTxs = loadedArchive?.transactions || [];
+    const allTxs = isArchivedView ? archivedTxs : combinedTxs;
+
+    let anchorDate = new Date();
+    if (isArchivedView) {
+      if (archivedTxs.length > 0) {
+        let maxTime = -Infinity;
+        for (const t of archivedTxs) {
+          const time = parseTxDate(t).getTime();
+          if (time > maxTime) maxTime = time;
+        }
+        if (Number.isFinite(maxTime)) anchorDate = new Date(maxTime);
+      } else if (loadedArchive?.endDate) {
+        anchorDate = parseTxDate({ date: loadedArchive.endDate });
+      }
+    }
 
     if (visualizerTab === 'days') {
       const dailyData = [];
       for (let i = 6; i >= 0; i--) {
-        const d = new Date();
+        const d = new Date(anchorDate);
         d.setDate(d.getDate() - i);
         const dd = String(d.getDate()).padStart(2, '0');
         const mm = String(d.getMonth() + 1).padStart(2, '0');
@@ -179,7 +232,7 @@ export default function SalesHistory({
         
         const total = allTxs
           .filter(t => t.date === dateStr)
-          .reduce((sum, t) => sum + t.netTotal, 0);
+          .reduce((sum, t) => sum + (Number(t.netTotal) || 0), 0);
           
         dailyData.push({
           label: `${dd}/${mm}`,
@@ -194,8 +247,7 @@ export default function SalesHistory({
       const weeklyData = [];
       const oneDayMs = 24 * 60 * 60 * 1000;
       for (let i = 3; i >= 0; i--) {
-        const now = new Date();
-        const endOfWeek = new Date(now.getTime() - i * 7 * oneDayMs);
+        const endOfWeek = new Date(anchorDate.getTime() - i * 7 * oneDayMs);
         const startOfWeek = new Date(endOfWeek.getTime() - 6 * oneDayMs);
         startOfWeek.setHours(0,0,0,0);
         endOfWeek.setHours(23,59,59,999);
@@ -203,7 +255,7 @@ export default function SalesHistory({
         const total = allTxs.filter(t => {
           const txDate = parseTxDate(t);
           return txDate >= startOfWeek && txDate <= endOfWeek;
-        }).reduce((sum, t) => sum + t.netTotal, 0);
+        }).reduce((sum, t) => sum + (Number(t.netTotal) || 0), 0);
         
         const startDd = String(startOfWeek.getDate()).padStart(2, '0');
         const startMm = String(startOfWeek.getMonth() + 1).padStart(2, '0');
@@ -225,35 +277,54 @@ export default function SalesHistory({
         'ஜனவரி', 'பிப்ரவரி', 'மார்ச்', 'ஏப்ரல்', 'மே', 'ஜூன்',
         'ஜூலை', 'ஆகஸ்ட்', 'செப்டம்பர்', 'அக்டோபர்', 'நவம்பர்', 'டிசம்பர்'
       ];
-      for (let i = 5; i >= 0; i--) {
-        const d = new Date();
-        d.setMonth(d.getMonth() - i);
-        const targetMonth = d.getMonth();
-        const targetYear = d.getFullYear();
-        
-        const total = allTxs.filter(t => {
-          const txDate = parseTxDate(t);
-          return txDate.getMonth() === targetMonth && txDate.getFullYear() === targetYear;
-        }).reduce((sum, t) => sum + t.netTotal, 0);
-        
-        monthlyData.push({
-          label: `${monthNamesTamil[targetMonth].slice(0, 3)}`,
-          fullLabel: `${monthNamesTamil[targetMonth]} ${targetYear}`,
-          value: total
-        });
+      const startYear = isArchivedView ? parseInt(String(selectedPeriod).split('-')[0], 10) : NaN;
+      if (isArchivedView && !isNaN(startYear)) {
+        for (let m = 0; m < 12; m++) {
+          const d = new Date(startYear, 3 + m, 1);
+          const targetMonth = d.getMonth();
+          const targetYear = d.getFullYear();
+
+          const total = allTxs.filter(t => {
+            const txDate = parseTxDate(t);
+            return txDate.getMonth() === targetMonth && txDate.getFullYear() === targetYear;
+          }).reduce((sum, t) => sum + (Number(t.netTotal) || 0), 0);
+
+          monthlyData.push({
+            label: `${monthNamesTamil[targetMonth].slice(0, 3)}`,
+            fullLabel: `${monthNamesTamil[targetMonth]} ${targetYear}`,
+            value: total
+          });
+        }
+      } else {
+        for (let i = 5; i >= 0; i--) {
+          const d = new Date(anchorDate.getFullYear(), anchorDate.getMonth() - i, 1);
+          const targetMonth = d.getMonth();
+          const targetYear = d.getFullYear();
+          
+          const total = allTxs.filter(t => {
+            const txDate = parseTxDate(t);
+            return txDate.getMonth() === targetMonth && txDate.getFullYear() === targetYear;
+          }).reduce((sum, t) => sum + (Number(t.netTotal) || 0), 0);
+          
+          monthlyData.push({
+            label: `${monthNamesTamil[targetMonth].slice(0, 3)}`,
+            fullLabel: `${monthNamesTamil[targetMonth]} ${targetYear}`,
+            value: total
+          });
+        }
       }
       return monthlyData;
     }
 
     if (visualizerTab === 'years') {
       const yearlyData = [];
-      const currentYear = new Date().getFullYear();
+      const currentYear = anchorDate.getFullYear();
       for (let i = 2; i >= 0; i--) {
         const targetYear = currentYear - i;
-        const total = allTxs.filter(t => {
+        const total = combinedTxs.filter(t => {
           const txDate = parseTxDate(t);
           return txDate.getFullYear() === targetYear;
-        }).reduce((sum, t) => sum + t.netTotal, 0);
+        }).reduce((sum, t) => sum + (Number(t.netTotal) || 0), 0);
         
         yearlyData.push({
           label: `${targetYear}`,

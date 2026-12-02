@@ -189,4 +189,70 @@ describe('mandatory year-end rollover and closed-year history', () => {
     await waitFor(() => expect(writeDatabase).toHaveBeenCalledTimes(2));
     expect(writeDatabase.mock.calls[1][0].products[0].currentStock).toBe(10.5);
   });
+
+  it('shows Enter (not F2) in shortcuts and makes Visualize Sales archive-aware across Current and Archived years', async () => {
+    const today = new Date();
+    const todayStr = `${String(today.getDate()).padStart(2, '0')}/${String(today.getMonth() + 1).padStart(2, '0')}/${today.getFullYear()}`;
+    const liveDb = normalizeDatabase({
+      products: [
+        { code: 'B01', name: 'HAMAM', tamilName: 'ஹமாம்', group: 'Soap', unit: 'piece',
+          priceType: 'Fixed', sellingPrice: 39, mrp: 40, currentStock: 20, slabs: [] }
+      ],
+      transactions: [
+        {
+          id: 'live-bill', invoiceNo: 1, date: todayStr, timestamp: today.toISOString(),
+          customerName: 'LIVE', grossTotal: 39, netTotal: 39,
+          items: [{ code: 'B01', qty: 1, overridePrice: '39.00', totalPrice: 39, priceType: 'Fixed' }]
+        }
+      ],
+      settings: { shopName: 'TEST SHOP', billCounter: { date: todayStr, next: 2 } }
+    });
+    const archivedData = {
+      period: '2025-26',
+      startDate: '01/04/2025',
+      endDate: '31/03/2026',
+      count: 1,
+      netTotal: 190,
+      transactions: [
+        {
+          id: 'arch-bill-1', invoiceNo: 42, date: '10/11/2025', time: '14:00:00',
+          customerName: 'OLD CUSTOMER', grossTotal: 190, netTotal: 190,
+          items: [{ code: 'B01', name: 'HAMAM', tamilName: 'ஹமாம்', unit: 'piece', qty: 1, overridePrice: '190.00', totalPrice: 190, priceType: 'Fixed', slabs: [] }]
+        }
+      ]
+    };
+
+    readDatabase.mockResolvedValue(liveDb);
+    listArchives.mockResolvedValue([
+      { period: '2025-26', startDate: '01/04/2025', endDate: '31/03/2026', count: 1, netTotal: 190 }
+    ]);
+    readArchive.mockResolvedValue(archivedData);
+
+    await openApp();
+    await waitFor(() => expect(document.querySelector('.billing-table')).not.toBeNull());
+
+    // Shortcuts legend shows Enter for search and no longer shows F2
+    expect(screen.getByText(/பொருள் தேட \/ Search Items/)).toBeTruthy();
+    expect(screen.queryByText('F2')).toBeNull();
+
+    // Open History -> Visualize Sales in Current Year includes archived years in Yearly view
+    fireEvent.click(screen.getByRole('button', { name: /History/ }));
+    const yearSelect = await screen.findByLabelText('Financial Year');
+    await waitFor(() => expect(yearSelect.textContent).toContain('FY 2025-26'));
+
+    fireEvent.click(screen.getByRole('button', { name: /Visualize Sales/ }));
+    fireEvent.click(screen.getByRole('button', { name: /வருடாந்திர \/ Yearly/ }));
+    await waitFor(() => expect(screen.getByText('₹229.00')).toBeTruthy());
+
+    // Close visualizer, switch to archived FY 2025-26, and verify Monthly view shows ₹190.00
+    fireEvent.click(screen.getByRole('button', { name: /Close \(Esc\)/ }));
+    fireEvent.change(yearSelect, { target: { value: '2025-26' } });
+    await screen.findByText('OLD CUSTOMER');
+
+    fireEvent.click(screen.getByRole('button', { name: /Visualize Sales/ }));
+    fireEvent.click(screen.getByRole('button', { name: /மாதாந்திர \/ Monthly/ }));
+    const modal = document.querySelector('.modal-content');
+    expect(modal.textContent).toContain('₹190.00');
+    expect(modal.textContent).toContain('நவ');
+  });
 });
